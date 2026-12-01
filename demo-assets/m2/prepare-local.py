@@ -9,7 +9,7 @@ ASSETS = Path(__file__).resolve().parent
 ROOT = ASSETS.parents[1]
 NS = "sistem-informasi-kebencanaan-bnpb"
 SENSOR_IMAGE = "sustuna/sensor-pantai@sha256:51fbd90d3891ad6e9f5768ad330ffb65205644cb29e50da65c7538f2e0b4397d"
-TESTER_IMAGE = "sustuna/tester-agent@sha256:b3143da159cf23a8744ede12b847da6208353754234d53a5a7b46d071cf277ec"
+TESTER_IMAGE = "sustuna/tester-agent@sha256:a8ca530d908419dfc6871cc01b5747655aededfda791bd76f6d80894bed6f00d"
 MANIFEST_URL = "https://raw.githubusercontent.com/susTuna/if4031-tester-agent/ebb55261711123a9a211739ffbf140a275caa6da/manifest.yaml"
 
 
@@ -65,6 +65,9 @@ def main():
     })
     with urllib.request.urlopen(MANIFEST_URL, timeout=30) as response:
         manifest = response.read().decode("utf-8")
+    # The pinned upstream manifest predates the revised digest in the official tutorial.
+    original_image = "sustuna/tester-agent@sha256:b3143da159cf23a8744ede12b847da6208353754234d53a5a7b46d071cf277ec"
+    manifest = manifest.replace(original_image, TESTER_IMAGE, 1)
     if TESTER_IMAGE not in manifest or "secretName: tester-key" not in manifest:
         raise ValueError("Official Tester Agent manifest does not match the supplied image/key reference")
     write_text("tester-manifest.yaml", manifest)

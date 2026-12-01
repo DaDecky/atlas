@@ -6,7 +6,7 @@ Status saat panduan ini dibuat: aset/panduan sudah tersedia pada branch `demo`; 
 
 Target mengikuti bukti cluster sebelumnya: Ubuntu 24.04 amd64, k3s `v1.37.2+k3s1`, node-a `10.0.0.40`, node-b `.41`, dan node-c `.42`. Installer dependency juga menerima Ubuntu 22.04/26.04 amd64. Gunakan 4 vCPU/8 GiB untuk node-a dan 2 vCPU/2 GiB untuk tiap worker sebagai topologi awal yang dilaporkan; amati kebutuhan memori saat scaling. Runner 10.000 VU disediakan terpisah dari cluster.
 
-Sebelum bootstrap, ketiga VM harus mempunyai IP LAN tersebut melalui konfigurasi VM/DHCP reservation, dapat diakses SSH, dan memiliki internet. Script tidak menebak interface/gateway atau mengganti Netplan. Aturan NetworkPolicy aplikasi masih mengikuti topologi ini; perubahan IP/CIDR memerlukan perubahan manifest aplikasi juga.
+Sebelum bootstrap, ketiga VM harus mempunyai IP LAN tersebut melalui konfigurasi VM/DHCP reservation, dapat diakses SSH, dan memiliki internet. Pada DigitalOcean, isi IP privat ketiga node, CIDR VPC dan dua URL NodePort pada `.deploy/demo-private/cluster.json`. Operator harus bisa menjangkau API k3s dan NodePort melalui jaringan privat. Bootstrap memilih interface pemilik IP yang dikonfigurasi tanpa mengganti Netplan. `demo.py deploy` merender NetworkPolicy dari IP yang sama.
 
 Pada mesin operator, siapkan alias SSH `atlas-node-a/b/c` di `~/.ssh/config`, misalnya:
 
@@ -134,7 +134,7 @@ python demo-assets/m2/demo.py configure-exam
 python demo-assets/m2/demo.py status --live
 ```
 
-Status lokal saja tidak membuktikan cluster sehat. Gunakan `--live` setelah VM hidup; jangan menyebut dataset P1 sudah dimuat sebelum import serta pemeriksaan ID/checksum selesai. Lampiran dataset dan konversi tetap menjadi tugas Dicky pada [panduan utama](../../demo.md).
+Status lokal saja tidak membuktikan cluster sehat. Gunakan `--live` setelah VM hidup; jangan menyebut dataset P1 sudah dimuat sebelum import serta pemeriksaan ID/checksum selesai. Konversi dan cek checksum resmi memakai `go run ./cmd/data-tool -mode convert-p1 -input <lampiran.gz>` dari `services/bnpb/aggregator`. Langkah pemuatan ada di [panduan utama](../../demo.md).
 
 ## 5. Terminal rekaman
 
@@ -157,6 +157,8 @@ python demo-assets/m2/demo.py --run-id rekaman-01 capture
 ```bash
 python demo-assets/m2/demo.py --run-id rekaman-01 start-satellite --recording-started
 ```
+
+Cek checkpoint aktual dengan `python demo-assets/m2/demo.py satellite-preflight`. Start mengulang pemeriksaan ini dan berhenti jika sudah ada checkpoint.
 
 Wrapper menolak pengulangan token yang sudah mempunyai receipt lokal. Respons dicatat; jika tidak ada receipt lokal, jangan menyimpulkan sesi di server belum pernah dimulai. Verifikasi dengan asisten jika ada start dari mesin lain. Perintah setup, deploy, status lokal, dan dry-run tidak memulai sesi.
 
@@ -281,7 +283,7 @@ Setelah video final di YouTube siap dan diperiksa semua anggota:
 python demo-assets/m2/demo.py --run-id rekaman-01 submit-video 'https://www.youtube.com/watch?v=VIDEO_ID'
 ```
 
-Perintah mengirim POST lalu membaca GET untuk verifikasi, menyimpan keduanya di evidence. Periksa respons HTTP 200 dan `received_at`. Tenggat: 29 November 2026 pukul 23.59 WIB.
+Perintah memakai `SATELLITE_GROUP_TOKEN` yang diisi lewat `init-env --interactive`. Perintah mengirim POST lalu membaca GET untuk verifikasi dan menyimpan keduanya di evidence. Cek `received_at` dan tenggat terbaru dari asisten.
 
 Status saat ini tanpa menghubungi cluster:
 

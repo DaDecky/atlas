@@ -141,7 +141,8 @@ python demo-assets/m2/export-audit.py --source SATELIT \
 
 | Materi | Lokasi atau penggunaan |
 | --- | --- |
-| Token demo Feed Satelit | `SATELLITE_TOKEN` di `.env.m2`, diteruskan deploy ke Secret `aggregator-credentials`. Dipakai untuk start sesi, stream, dan pengiriman video sesuai email. |
+| Token demo Feed Satelit | `SATELLITE_TOKEN` di `.env.m2`, diteruskan deploy ke Secret `aggregator-credentials`. Dipakai untuk start sesi dan stream ujian. |
+| Group token Feed Satelit | `SATELLITE_GROUP_TOKEN` di `.env.m2`, dipakai untuk verifikasi dan pengiriman video. |
 | `AUDIT_TOKEN` | Bearer token Audit API Atlas. Email ini tidak secara eksplisit memberikan token Audit yang berbeda; gunakan konfigurasi yang disepakati dengan asisten. |
 | `PANTAI_AUTH_TOKEN` | Token HTTP bersama antara Sensor Pantai dan adapter Atlas, termasuk pembacaan histori untuk error budget. |
 | Kunci ujian Sensor Pantai | Berkas `key` dalam Secret `pantai-key`, dipasang sebagai `/var/run/pantai/key`. Ini berbeda dari `PANTAI_AUTH_TOKEN`. |
@@ -262,7 +263,7 @@ Gunakan [manifest resmi yang dirujuk README](https://raw.githubusercontent.com/s
 curl -fsSL \
   https://raw.githubusercontent.com/susTuna/if4031-tester-agent/ebb55261711123a9a211739ffbf140a275caa6da/manifest.yaml \
   -o "$PRIVATE_DIR/tester-manifest.yaml"
-grep -F 'sustuna/tester-agent@sha256:b3143da159cf23a8744ede12b847da6208353754234d53a5a7b46d071cf277ec' \
+grep -F 'sustuna/tester-agent@sha256:a8ca530d908419dfc6871cc01b5747655aededfda791bd76f6d80894bed6f00d' \
   "$PRIVATE_DIR/tester-manifest.yaml"
 kubectl apply -f "$PRIVATE_DIR/tester-manifest.yaml"
 kubectl -n tester-agent rollout status daemonset/tester-agent --timeout=5m
@@ -340,7 +341,16 @@ PY
 
 Hash dihitung dari `event_id` yang diurutkan berdasarkan byte UTF-8, dipisahkan satu newline, tanpa newline tambahan di akhir; ini mengikuti cara checksum Atlas di `audit.go`. Jangan memakai checksum berkas gzip sebagai penggantinya.
 
-**Checkpoint pemuatan yang harus diselesaikan sebelum rekaman:** lampiran berisi `SeismicEvent`, sedangkan `data-tool -mode load` menerima JSONL `HazardEvent` kanonik. Repo belum menyediakan perintah konversi lampiran ini secara langsung. Gunakan pemetaan yang sama dengan `MapSeismic` di [mapping.go](services/bnpb/aggregator/internal/aggregator/mapping.go), pertahankan `event_id` sebagai `source_ref_id`, dan gunakan `CanonicalHazardID` untuk identitasnya. Siapkan serta periksa hasil konversi sebagai `$PRIVATE_DIR/seismic-hazards.jsonl`; jangan memasukkan JSONL sumber langsung ke loader.
+**Konversi sebelum rekaman.** Loader menerima `HazardEvent`. Converter memakai `MapSeismic` untuk memetakan lampiran, mempertahankan identitas `event_id`, dan memverifikasi 25.001 ID unik beserta checksum sebelum mencetak hasil.
+
+```bash
+ROOT="$PWD"
+(
+  cd services/bnpb/aggregator
+  go run ./cmd/data-tool -mode convert-p1 -input "$ROOT/.deploy/demo-private/seismic_events.jsonl.gz"
+) > "$ROOT/.deploy/demo-private/seismic-hazards.jsonl.tmp" &&
+  mv "$ROOT/.deploy/demo-private/seismic-hazards.jsonl.tmp" "$ROOT/.deploy/demo-private/seismic-hazards.jsonl"
+```
 
 Image Aggregator sudah menyertakan `data-tool`. Setelah konversi benar, dalam fase persiapan bulk-load yang terkoordinasi dengan pemegang ingestion BMKG, gunakan konfigurasi cluster dan writer epoch yang sedang berlaku:
 
@@ -661,9 +671,9 @@ Gunakan `\dn`, `\dt *.*`, dan query terarah pada schema shard yang benar. Tunjuk
 - [ ] Terminal, kode, dashboard, dan database terbaca; suara jelas.
 - [ ] Token, kunci, password, isi Secret, dan `.env.m2` tidak terlihat.
 - [ ] Video di YouTube public/unlisted, tanpa shortener, dengan judul dan deskripsi sesuai tutorial.
-- [ ] Tautan dapat dibuka oleh penilai dan pengiriman dilakukan sebelum 29 November 2026 pukul 23.59 WIB.
+- [ ] Tautan dapat dibuka oleh penilai dan pengiriman dilakukan sebelum tenggat terbaru dari asisten.
 
-Jalankan pengiriman setelah URL final tersedia, menggunakan token kelompok dari email. Input URL di bawah tidak mengandung token:
+Jalankan pengiriman setelah URL final tersedia, menggunakan group token dari email awal. Input URL di bawah tidak mengandung token:
 
 ```bash
 read -rp 'URL video YouTube: ' VIDEO_URL
@@ -673,11 +683,11 @@ print(json.dumps({"url": sys.argv[1]}))
 PY
 )"
 curl --fail-with-body -sS -X POST \
-  -H "Authorization: Bearer $SATELLITE_TOKEN" \
+  -H "Authorization: Bearer $SATELLITE_GROUP_TOKEN" \
   -H 'Content-Type: application/json' --data-binary "$VIDEO_BODY" \
   https://satellite.naufarrel.dev/v1/video \
   | tee "$EVIDENCE/video-submission.json"
-curl --fail-with-body -sS -H "Authorization: Bearer $SATELLITE_TOKEN" \
+curl --fail-with-body -sS -H "Authorization: Bearer $SATELLITE_GROUP_TOKEN" \
   https://satellite.naufarrel.dev/v1/video \
   | tee "$EVIDENCE/video-submission-check.json"
 ```

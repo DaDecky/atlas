@@ -15,7 +15,7 @@ ASSETS = Path(__file__).resolve().parent
 ROOT = ASSETS.parents[1]
 PRIVATE = ROOT / ".deploy" / "demo-private"
 KUBECONFIG = PRIVATE / "cluster" / "kubeconfig.yaml"
-EXPECTED_NODES = {"atlas-node-a": "10.0.0.40", "atlas-node-b": "10.0.0.41", "atlas-node-c": "10.0.0.42"}
+EXPECTED_NODES = {"atlas-node-a", "atlas-node-b", "atlas-node-c"}
 
 
 def utc_now():
@@ -35,20 +35,24 @@ def load_config(path=None):
 
 def validate_config(config):
     nodes = config.get("nodes", [])
-    if len(nodes) != 3 or {node.get("name") for node in nodes} != set(EXPECTED_NODES):
+    if len(nodes) != 3 or {node.get("name") for node in nodes} != EXPECTED_NODES:
         raise ValueError("Atlas needs exactly atlas-node-a/b/c, with unique names")
     if len({node.get("ssh") for node in nodes}) != 3:
         raise ValueError("Each VM needs a distinct SSH alias")
+    network = ipaddress.IPv4Network(config["node_network"])
+    addresses = [ipaddress.IPv4Address(node["ip"]) for node in nodes]
+    if len(set(addresses)) != len(nodes) or any(not ip.is_private or ip not in network or ip in (network.network_address, network.broadcast_address) for ip in addresses):
+        raise ValueError("Node IPs must be distinct private host addresses inside node_network")
     for node in nodes:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", node.get("ssh", "")):
             raise ValueError("Use SSH aliases from ~/.ssh/config, without shell characters or user@host")
-        if str(ipaddress.ip_address(node["ip"])) != EXPECTED_NODES[node["name"]]:
-            raise ValueError("Node IPs must match the current Atlas NetworkPolicies: 10.0.0.40/41/42")
         if node.get("role") != ("server" if node["name"] == "atlas-node-a" else "agent"):
             raise ValueError("atlas-node-a is the server; b/c are agents")
-    for field, expected in [("pod_cidr", "10.42.0.0/16"), ("service_cidr", "10.43.0.0/16"), ("node_network", "10.0.0.0/24")]:
+    for field, expected in [("pod_cidr", "10.42.0.0/16"), ("service_cidr", "10.43.0.0/16")]:
         if str(ipaddress.ip_network(config.get(field, ""))) != expected:
             raise ValueError("NetworkPolicies expect " + field + "=" + expected)
+    if any(network.overlaps(ipaddress.IPv4Network(config[field])) for field in ("pod_cidr", "service_cidr")):
+        raise ValueError("Node LAN must not overlap the pod or service network")
     if not re.fullmatch(r"v1\.\d+\.\d+\+k3s\d+", config.get("k3s_version", "")):
         raise ValueError("Invalid pinned K3s version")
     if config.get("namespace") != "sistem-informasi-kebencanaan-bnpb":

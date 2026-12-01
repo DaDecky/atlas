@@ -6,6 +6,7 @@
   "expected_event_id_checksum": "8600358903602dad850c6a5bd96b670336ad0d4ffd9a69932dea25c58b344f0f",
   "checksum_definition": "UTF-8 event_id byte-sorted, joined with one newline, no trailing newline",
   "mapping": "services/bnpb/aggregator/internal/aggregator/mapping.go: MapSeismic",
+  "converter": "from services/bnpb/aggregator: go run ./cmd/data-tool -mode convert-p1 -input <seismic_events.jsonl.gz>",
   "identity": "source=BMKG, source_ref_id=event_id, hazard_id=CanonicalHazardID(BMKG,event_id)",
   "identity_formula": "hex SHA256 of UTF-8 BMKG + NUL byte + UTF-8 event_id",
   "preserve": [

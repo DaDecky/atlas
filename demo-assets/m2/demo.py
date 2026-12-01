@@ -107,14 +107,25 @@ class Demo:
                 if not raw.startswith(b"01-Atlas.") or len(raw.splitlines()) != 1:
                     raise ValueError("Invalid exam key format: " + filename)
         from cluster import Cluster
-        Cluster(self.config, self.runner).verify()
+        verified = Cluster(self.config, self.runner).verify()
         command = [sys.executable, str(ROOT / "scripts/deploy-k8s.py"), "--build", "--overlay", "demo",
                    "--enable-ingestion", "--enable-telemetry", "--kubeconfig", str(KUBECONFIG), "--context", self.config["context"],
-                   "--tag", self.config["image_tag"], "--load-vms", *[node["ssh"] for node in self.config["nodes"]]]
+                   "--tag", self.config["image_tag"], "--load-vms", *[node["ssh"] for node in self.config["nodes"]],
+                   "--demo-node-ips", *[node["ip"] for node in self.config["nodes"]]]
+        if cidrs := verified.get("node_pod_cidrs"):
+            command += ["--demo-pod-cidrs", *cidrs]
         environment = os.environ.copy()
         environment["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
         self.runner.run(command, env=environment, timeout=3600, stream=True)
         self.configure_exam()
+
+    def satellite_preflight(self):
+        result = self.kubectl("-n", self.config["namespace"], "exec", "deployment/aggregator", "--",
+                              "data-tool", "-mode", "satellite-checkpoint", "-config", "/etc/atlas/data/config.json")
+        state = {"dry_run": True} if self.runner.dry_run else json.loads(result)
+        self.emit("satellite-checkpoint.json", state)
+        if not self.runner.dry_run and state.get("has_checkpoint") is not False:
+            raise ValueError("Satellite storage already has a checkpoint; use clean exam storage before starting the feed")
 
     def start_satellite(self):
         token = self.required("SATELLITE_TOKEN")
@@ -124,6 +135,7 @@ class Demo:
             state = json.loads(state_file.read_text())
             if state.get("token_fingerprint") == fingerprint:
                 raise ValueError("This token already has a local start receipt; no second start was sent")
+        self.satellite_preflight()
         result = self.request(SATELLITE, "/v1/exam/start", token=token, method="POST")
         if not self.runner.dry_run:
             save_json(state_file, {"token_fingerprint": fingerprint, "run_id": self.run_id, "started_at": utc_now()})
@@ -277,13 +289,17 @@ def parser():
     command.add_argument("--interactive", action="store_true", help="read token and exam keys with hidden prompts")
     command = commands.add_parser("status")
     command.add_argument("--live", action="store_true")
-    for name in ["deploy", "configure-exam", "ports", "capture", "runner-services", "p3-list", "p3-replay", "export-satellite", "error-budget", "scale-sequence"]:
+    for name in ["deploy", "configure-exam", "ports", "capture", "runner-services", "p3-list", "p3-replay", "export-satellite", "satellite-preflight", "error-budget", "scale-sequence"]:
         commands.add_parser(name)
     command = commands.add_parser("start-satellite")
     command.add_argument("--recording-started", action="store_true", required=True)
     command = commands.add_parser("exam")
     command.add_argument("problem", choices=["p1", "p2", "p3", "p5"])
     command.add_argument("--since")
+    command = commands.add_parser("export-audit")
+    command.add_argument("--source", required=True, choices=["BMKG", "PVMBG", "SATELIT", "SENSOR_PANTAI"])
+    command = commands.add_parser("probe")
+    command.add_argument("--source", choices=["BMKG", "PVMBG", "SATELIT", "SENSOR_PANTAI"])
     command = commands.add_parser("audit")
     command.add_argument("--source", choices=["BMKG", "PVMBG", "SATELIT", "SENSOR_PANTAI"], default="BMKG")
     command = commands.add_parser("p3-policy")
@@ -318,11 +334,16 @@ def main():
         helpers = runpy.run_path(str(ROOT / "scripts/deploy-k8s.py"), run_name="atlas_demo_environment")
         helpers["environment"](ROOT / ".env.m2")
         if args.interactive:
-            token = getpass.getpass("Satellite demo token (Enter preserves existing): ")
-            if token:
+            tokens = {}
+            for name, label in [("SATELLITE_TOKEN", "Satellite demo token"), ("SATELLITE_GROUP_TOKEN", "Satellite group token for video submission")]:
+                token = getpass.getpass(label + " (Enter preserves existing): ").strip()
+                if token:
+                    tokens[name] = token
+            if tokens:
                 text = (ROOT / ".env.m2").read_text(encoding="utf-8-sig")
-                lines = [line for line in text.splitlines() if not line.startswith("SATELLITE_TOKEN=")]
-                write_private(ROOT / ".env.m2", "\n".join([*lines, "SATELLITE_TOKEN=" + token, ""]))
+                lines = [line for line in text.splitlines() if line.partition("=")[0] not in tokens]
+                lines.extend(f"{name}={value}" for name, value in tokens.items())
+                write_private(ROOT / ".env.m2", "\n".join([*lines, ""]))
             for filename in ["pantai.key", "tester.key"]:
                 key = getpass.getpass(filename + " from assistant email (Enter preserves existing): ")
                 if key:
@@ -345,8 +366,13 @@ def main():
     elif args.command == "ports": demo.ports()
     elif args.command == "capture": demo.capture()
     elif args.command == "runner-services": demo.runner_services()
+    elif args.command == "satellite-preflight": demo.satellite_preflight()
     elif args.command == "start-satellite": demo.start_satellite()
     elif args.command == "exam": demo.exam(args.problem, args.since)
+    elif args.command == "probe":
+        path = "/hazards?limit=50" + ("&source=" + args.source if args.source else "")
+        page = demo.request(config["client_url"], path, token=demo.login("FIELD_TEAM"))
+        demo.emit("probe.json", page)
     elif args.command == "audit":
         demo.emit("audit-" + args.source + ".json", demo.request(config["audit_url"], "/internal/audit/checksum?source=" + args.source, token=demo.required("AUDIT_TOKEN")))
     elif args.command == "p3-list":
@@ -359,10 +385,12 @@ def main():
         print("Policy applied. Wait for the projected file to update before replay; this command does not replay automatically.")
     elif args.command == "field-report": demo.field_report(args.repeat)
     elif args.command == "prepare-rollout": demo.prepare_rollout(args.tag)
-    elif args.command == "export-satellite":
+    elif args.command in ("export-satellite", "export-audit"):
+        source = "SATELIT" if args.command == "export-satellite" else args.source
+        output = "p4-satellite.json" if args.command == "export-satellite" else f"audit-events-{source.lower()}.json"
         environment = os.environ.copy()
         environment.update(AUDIT_TOKEN=demo.required("AUDIT_TOKEN"), AUDIT_URL=config["audit_url"])
-        demo.runner.run([sys.executable, str(ASSETS / "export-audit.py"), "--source", "SATELIT", "--output", str(demo.evidence / "p4-satellite.json")], env=environment, stream=True)
+        demo.runner.run([sys.executable, str(ASSETS / "export-audit.py"), "--source", source, "--output", str(demo.evidence / output)], env=environment, stream=True)
     elif args.command == "error-budget":
         if args.dry_run:
             print("PLAN read p5-window.json/notifier.log and run scripts/error-budget.py")
@@ -395,8 +423,13 @@ def main():
         url = urlparse(args.url)
         if url.scheme != "https" or url.hostname not in ("www.youtube.com", "youtube.com") or url.username or url.password:
             raise ValueError("Use the final HTTPS YouTube URL without a link shortener")
-        demo.emit("video-submission.json", demo.request(SATELLITE, "/v1/video", token=demo.required("SATELLITE_TOKEN"), payload={"url": args.url}))
-        demo.emit("video-submission-check.json", demo.request(SATELLITE, "/v1/video", token=demo.required("SATELLITE_TOKEN")))
+        token = demo.required("SATELLITE_GROUP_TOKEN")
+        receipt = demo.request(SATELLITE, "/v1/video", token=token, payload={"url": args.url})
+        demo.emit("video-submission.json", receipt)
+        submitted = demo.request(SATELLITE, "/v1/video", token=token)
+        demo.emit("video-submission-check.json", submitted)
+        if not args.dry_run and (not receipt.get("received_at") or submitted.get("url") != args.url):
+            raise RuntimeError("Video submission receipt or verified URL did not match")
 
 
 if __name__ == "__main__":

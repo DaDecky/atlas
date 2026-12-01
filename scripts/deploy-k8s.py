@@ -90,9 +90,15 @@ def main():
     parser.add_argument("--env-file", type=Path, default=ROOT / ".env.m2")
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--load-vms", nargs="+", help="existing SSH aliases for image import")
+    parser.add_argument("--demo-pod-cidrs", nargs=3, help="observed per-node pod CIDRs for the demo NetworkPolicy")
+    parser.add_argument("--demo-node-ips", nargs=3, help="private node IPs for the generated demo NetworkPolicy")
     parser.add_argument("--kind-cluster", help="import images into an existing kind cluster")
     parser.add_argument("--tag", default="m2-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S"))
     args = parser.parse_args()
+    if args.demo_pod_cidrs and not args.demo_node_ips:
+        parser.error("--demo-pod-cidrs requires --demo-node-ips")
+    if args.demo_node_ips and args.overlay != "demo":
+        parser.error("--demo-node-ips requires --overlay demo")
     if args.enable_ingestion and args.overlay != "demo":
         parser.error("--enable-ingestion requires --overlay demo")
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", args.namespace):
@@ -108,7 +114,13 @@ def main():
     run(kube + ["cluster-info"])
     cache = ROOT / ".deploy"
     cache.mkdir(exist_ok=True)
-    run(["python", "scripts/build-k8s-manifests.py"])
+    generator = ["python", "scripts/build-k8s-manifests.py"]
+    demo_overlay = cache / "demo-topology.json"
+    if args.demo_node_ips:
+        generator += ["--demo-output", str(demo_overlay), "--demo-node-ips", *args.demo_node_ips]
+    if args.demo_pod_cidrs:
+        generator += ["--demo-pod-cidrs", *args.demo_pod_cidrs]
+    run(generator)
     values = environment(args.env_file.resolve())
     images = ["atlas/" + name + ":" + args.tag for name in SERVICES]
     if args.build:
@@ -197,6 +209,11 @@ def main():
     secret("pantai-token", {"token": values["PANTAI_AUTH_TOKEN"]})
     overlay = {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "namespace": NS, "resources": ["../deploy/k8s/overlays/" + args.overlay], "images": [{"name": "atlas/" + name, "newTag": args.tag} for name in SERVICES]}
     patches = []
+    if args.demo_node_ips:
+        topology = json.loads(demo_overlay.read_text(encoding="utf-8"))
+        overlay["resources"] = ["../deploy/k8s/base"]
+        overlay["replicas"] = topology["replicas"]
+        patches.extend(topology["patches"])
     if args.enable_telemetry:
         overlay["resources"].append("../deploy/k8s/telemetry")
         env = [

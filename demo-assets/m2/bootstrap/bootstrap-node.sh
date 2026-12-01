@@ -31,14 +31,18 @@ fi
 [[ $EUID == 0 && $(uname -s) == Linux ]] || { echo 'Run as root on the Linux VM' >&2; exit 2; }
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 bash "$script_dir/setup-os.sh" --role node
-python3 - "$node_ip" "$server_ip" "$node_network" "$pod_cidr" "$service_cidr" <<'PY'
+flannel_iface=$(python3 - "$node_ip" "$server_ip" "$node_network" "$pod_cidr" "$service_cidr" <<'PY'
 import ipaddress, subprocess, sys
 for value in sys.argv[1:3]: ipaddress.ip_address(value)
 for value in sys.argv[3:]: ipaddress.ip_network(value)
-addresses = subprocess.check_output(['ip', '-4', '-o', 'addr', 'show'], text=True)
-if not any(part.split('/')[0] == sys.argv[1] for part in addresses.split() if '/' in part):
-    raise SystemExit('Configured node IP is absent. Set the VM LAN address/DHCP reservation before bootstrap.')
+import re
+lines = subprocess.check_output(['ip', '-4', '-o', 'addr', 'show'], text=True).splitlines()
+interfaces = {fields[1].split('@')[0] for fields in map(str.split, lines) if len(fields) > 3 and fields[3].split('/')[0] == sys.argv[1]}
+if len(interfaces) != 1 or not re.fullmatch(r'[A-Za-z0-9_.-]+', next(iter(interfaces), '')):
+    raise SystemExit('Configured node IP must belong to one usable private interface.')
+print(interfaces.pop())
 PY
+)
 service=k3s
 [[ $role == server ]] || service=k3s-agent
 if command -v k3s >/dev/null; then
@@ -86,6 +90,7 @@ if [[ $role == server ]]; then
   cat > /etc/rancher/k3s/config.yaml <<EOF
 node-name: $node_name
 node-ip: $node_ip
+flannel-iface: $flannel_iface
 advertise-address: $node_ip
 tls-san:
   - $server_ip
@@ -100,6 +105,7 @@ else
   cat > /etc/rancher/k3s/config.yaml <<EOF
 node-name: $node_name
 node-ip: $node_ip
+flannel-iface: $flannel_iface
 server: https://$server_ip:6443
 token-file: $token_file
 EOF

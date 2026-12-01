@@ -51,6 +51,27 @@ class OperationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ops_common.validate_config(value)
 
+    def test_private_vpc_config_is_accepted_and_forwarded_to_deploy(self):
+        self.config["node_network"] = "10.120.0.0/20"
+        addresses = ["10.120.0.5", "10.120.0.7", "10.120.0.9"]
+        for node, address in zip(self.config["nodes"], addresses):
+            node["ip"] = address
+        ops_common.validate_config(self.config)
+        instance = self.make_demo()
+        with patch.object(instance, "configure_exam"):
+            instance.deploy()
+        command = next(args for args, _ in instance.runner.calls if "deploy-k8s.py" in str(args))
+        self.assertEqual(command[command.index("--demo-node-ips") + 1:], addresses)
+
+    def test_start_refuses_existing_checkpoint_before_http(self):
+        runner = RecordingRunner(dry_run=False)
+        with tempfile.TemporaryDirectory() as folder, patch.object(demo, "PRIVATE", Path(folder)):
+            instance = self.make_demo(runner)
+            with patch.object(instance, "kubectl", return_value=b'{"has_checkpoint":true,"committed_offset":0}'), patch.object(instance, "emit"), patch.object(instance, "request") as http:
+                with self.assertRaisesRegex(ValueError, "already has a checkpoint"):
+                    instance.start_satellite()
+                http.assert_not_called()
+
     def test_run_id_cannot_escape_private_folder(self):
         with self.assertRaises(ValueError):
             demo.Demo(self.config, RecordingRunner(), "../../outside")
@@ -94,7 +115,7 @@ class OperationTests(unittest.TestCase):
             def save(path, value):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps(value))
-            with patch.object(demo, "save_json", side_effect=save), patch.object(instance, "emit"), patch.object(instance, "request", return_value={"ok": True}) as http:
+            with patch.object(demo, "save_json", side_effect=save), patch.object(instance, "emit"), patch.object(instance, "satellite_preflight"), patch.object(instance, "request", return_value={"ok": True}) as http:
                 instance.start_satellite()
                 self.assertEqual(http.call_args.kwargs["method"], "POST")
                 self.assertNotIn("payload", http.call_args.kwargs)

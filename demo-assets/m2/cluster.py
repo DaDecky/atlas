@@ -1,13 +1,14 @@
 """Bootstrap the three Atlas VMs over SSH, or inspect the planned commands offline."""
 
 import argparse
+import ipaddress
 import json
 from pathlib import Path
 import shlex
 import sys
 import uuid
 
-from ops_common import ASSETS, EXPECTED_NODES, KUBECONFIG, PRIVATE, Runner, kube, load_config, save_json, utc_now, write_private, yaml_module
+from ops_common import ASSETS, KUBECONFIG, PRIVATE, Runner, kube, load_config, save_json, utc_now, write_private, yaml_module
 
 
 class Cluster:
@@ -64,24 +65,32 @@ class Cluster:
         write_private(KUBECONFIG, yaml.safe_dump(value))
 
     def verify(self):
-        self.runner.run(kube(self.config, "wait", "--for=condition=Ready", *["node/" + name for name in EXPECTED_NODES], "--timeout=300s"))
+        expected = {node["name"]: node["ip"] for node in self.config["nodes"]}
+        self.runner.run(kube(self.config, "wait", "--for=condition=Ready", *["node/" + name for name in expected], "--timeout=300s"))
         raw = self.runner.run(kube(self.config, "get", "nodes", "-o", "json"))
         if self.runner.dry_run:
             return {"dry_run": True, "cluster_contacted": False}
         nodes = json.loads(raw)["items"]
-        if {node["metadata"]["name"] for node in nodes} != set(EXPECTED_NODES):
+        if {node["metadata"]["name"] for node in nodes} != set(expected):
             raise ValueError("Cluster nodes do not match the three-node Atlas placement")
         boots = set()
+        pod_cidrs = []
+        pod_network = ipaddress.IPv4Network(self.config["pod_cidr"])
         for node in nodes:
             name = node["metadata"]["name"]
-            if not any(address["type"] == "InternalIP" and address["address"] == EXPECTED_NODES[name] for address in node["status"]["addresses"]):
+            if not any(address["type"] == "InternalIP" and address["address"] == expected[name] for address in node["status"]["addresses"]):
                 raise ValueError("Unexpected InternalIP for " + name)
             if node["status"]["nodeInfo"]["kubeletVersion"] != self.config["k3s_version"]:
                 raise ValueError("K3s version mismatch for " + name)
             boots.add(node["status"]["nodeInfo"]["bootID"])
+            subnet = ipaddress.IPv4Network(node["spec"]["podCIDR"])
+            if not subnet.subnet_of(pod_network) or subnet.num_addresses < 4 or any(subnet.overlaps(other) for other in pod_cidrs):
+                raise ValueError("Unexpected pod CIDR for " + name)
+            pod_cidrs.append(subnet)
         if len(boots) != 3 or "" in boots:
             raise ValueError("The three nodes must have distinct kernel boot IDs")
-        result = {"verified_at": utc_now(), "nodes_ready": 3, "distinct_kernels": 3, "k3s_version": self.config["k3s_version"]}
+        result = {"verified_at": utc_now(), "nodes_ready": 3, "distinct_kernels": 3, "k3s_version": self.config["k3s_version"],
+                  "node_pod_cidrs": sorted(map(str, pod_cidrs))}
         save_json(PRIVATE / "cluster/verified.json", result)
         return result
 

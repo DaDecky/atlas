@@ -4,6 +4,8 @@
 JSON is a YAML subset accepted by kubectl and Kustomize. Vendor manifests and
 the data owner's deploy/store base are referenced, never rewritten here.
 """
+import argparse
+import ipaddress
 import json
 from pathlib import Path
 
@@ -88,6 +90,17 @@ def workload(name, role, port, sizes, *, stateful=False, health="/health", owner
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--demo-output", type=Path, help="write an additional demo overlay for the configured LAN")
+    parser.add_argument("--demo-node-ips", type=ipaddress.IPv4Address, nargs=3)
+    parser.add_argument("--demo-pod-cidrs", type=ipaddress.IPv4Network, nargs=3)
+    args = parser.parse_args()
+    if args.demo_pod_cidrs and (not args.demo_output or any(net.num_addresses < 4 for net in args.demo_pod_cidrs)):
+        parser.error("custom pod CIDRs require a demo output and at least four addresses per subnet")
+    if bool(args.demo_output) != bool(args.demo_node_ips) or args.demo_node_ips and (
+        len(set(args.demo_node_ips)) != 3 or not all(ip.is_private for ip in args.demo_node_ips)
+    ):
+        parser.error("custom demo output requires three distinct private IPv4 node addresses")
     objects = []
     for name, owner in [("auth-db", "auth"), ("bmkg-db", "bmkg"), ("pvmbg-db", "pvmbg")]:
         objects += [service(name, 5432, True), workload(name, "store", 5432, ("512Mi", "1Gi"), stateful=True, owner=owner, volume="/var/lib/postgresql", image="postgres:18.3-alpine@sha256:54451ecb8ab38c24c3ec123f2fd501303a3a1856a5c66e98cecf2460d5e1e9d7")]
@@ -122,7 +135,9 @@ def main():
     write("vendor/sensor-pantai/kustomization.yaml", {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "resources": ["manifest.yaml"]})
     write("overlays/dev/kustomization.yaml", {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "resources": ["../../base"], "replicas": [{"name": "canonical-store", "count": 1}], "patches": [{"target": {"kind": "StatefulSet", "name": "canonical-store"}, "patch": json.dumps([{"op": "remove", "path": "/spec/volumeClaimTemplates/0/spec/storageClassName"}])}]})
     pin = {"target": {"kind": "Deployment", "name": "auth|bmkg|pvmbg|consumer-a|consumer-b|notifier"}, "patch": json.dumps([{"op": "add", "path": "/spec/template/spec/nodeSelector", "value": {"kubernetes.io/hostname": "atlas-node-a"}}])}
-    host_addresses = ["10.0.0." + str(host) for host in [40, 41, 42]] + ["10.42." + str(subnet) + "." + str(host) for subnet in [0, 2, 4] for host in [0, 1]]
+    proxmox_ips = ["10.0.0." + str(host) for host in [40, 41, 42]]
+    pod_host_ips = ["10.42." + str(subnet) + "." + str(host) for subnet in [0, 2, 4] for host in [0, 1]]
+    host_addresses = proxmox_ips + pod_host_ips
     host_patch = {"target": {"kind": "NetworkPolicy", "name": "canonical-store-owner|auth-db-owner|bmkg-db-owner|pvmbg-db-owner"}, "patch": json.dumps([{"op": "add", "path": "/spec/ingress/0/from/-", "value": {"ipBlock": {"cidr": address + "/32"}}} for address in host_addresses])}
     # The existing Proxmox Tester Agent uses host networking in dev as well.
     dev_path = ROOT / "overlays/dev/kustomization.yaml"
@@ -132,6 +147,15 @@ def main():
     demo = {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "resources": ["../../base"], "replicas": [{"name": "aggregator", "count": 3}], "patches": [pin, host_patch, {"target": {"kind": "StatefulSet", "name": "auth-db|bmkg-db|pvmbg-db|rabbitmq"}, "patch": pin["patch"]}, {"target": {"kind": "Deployment", "name": "aggregator"}, "patch": json.dumps([{"op": "add", "path": "/spec/template/spec/containers/0/env/-", "value": {"name": "INGESTION_DISABLED", "value": "1"}}, {"op": "add", "path": "/spec/template/spec/containers/0/env/-", "value": {"name": "CLUSTER_DATA_CONFIG", "value": "/etc/atlas/data/config.json"}}, {"op": "add", "path": "/spec/template/spec/volumes/-", "value": {"name": "data-config", "secret": {"secretName": "canonical-data-config"}}}, {"op": "add", "path": "/spec/template/spec/containers/0/volumeMounts/-", "value": {"name": "data-config", "mountPath": "/etc/atlas/data", "readOnly": True}}])}]}
     demo["replicas"] += [{"name": "auth", "count": 2}, {"name": "client-api", "count": 3}]
     write("overlays/demo/kustomization.yaml", demo)
+    if args.demo_output:
+        if args.demo_pod_cidrs:
+            pod_host_ips = [str(network.network_address + offset) for network in args.demo_pod_cidrs for offset in (0, 1)]
+        addresses = [*map(str, args.demo_node_ips), *pod_host_ips]
+        host_patch["patch"] = json.dumps([
+            {"op": "add", "path": "/spec/ingress/0/from/-", "value": {"ipBlock": {"cidr": address + "/32"}}}
+            for address in addresses
+        ])
+        args.demo_output.write_text(json.dumps(demo, indent=2) + "\n", encoding="utf-8")
     print("Generated base and dev/demo overlays; vendor manifests preserved")
 
 

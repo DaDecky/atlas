@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 
 	"atlas/services/bnpb/aggregator/internal/aggregator"
 	"atlas/services/bnpb/aggregator/internal/placement"
+	"github.com/jackc/pgx/v5"
 )
 
 type options struct {
@@ -25,14 +27,14 @@ type options struct {
 func run() error {
 	var o options
 
-	flag.StringVar(&o.mode, "mode", "generate", "generate, placement, export-store, load, or metrics")
+	flag.StringVar(&o.mode, "mode", "generate", "generate, placement, export-store, convert-p1, load, metrics, or satellite-checkpoint")
 	flag.StringVar(&o.nodes, "nodes", "", "comma-separated Kubernetes node names for placement")
 	flag.StringVar(&o.namespace, "namespace", "sistem-informasi-kebencanaan-bnpb", "placement namespace")
 	flag.StringVar(&o.placementName, "placement-name", "canonical-placement", "placement ConfigMap name")
 	flag.IntVar(&o.count, "count", 1000, "synthetic event count")
 	flag.StringVar(&o.prefix, "prefix", "synthetic-quake", "unique reference prefix for this dataset or spike")
 	flag.StringVar(&o.region, "region", "Jawa Barat", "region for the regional spike")
-	flag.StringVar(&o.input, "input", "-", "canonical HazardEvent JSONL input, - for stdin")
+	flag.StringVar(&o.input, "input", "-", "JSONL input file (gzip supported for convert-p1), - for stdin")
 	flag.StringVar(&o.config, "config", "", "mounted cluster data configuration")
 	flag.Int64Var(&o.epoch, "epoch", 1, "currently sealed BMKG writer epoch")
 	flag.Parse()
@@ -42,6 +44,8 @@ func run() error {
 		return printPlacement(o)
 	case "export-store":
 		return exportStore()
+	case "convert-p1":
+		return convertP1(o.input, os.Stdout)
 	}
 
 	if o.count < 1 {
@@ -52,8 +56,8 @@ func run() error {
 		return generate(o)
 	}
 
-	if (o.mode != "load" && o.mode != "metrics") || o.config == "" {
-		return fmt.Errorf("load requires -config; input is canonical JSONL, convert assistant CSV explicitly before loading")
+	if (o.mode != "load" && o.mode != "metrics" && o.mode != "satellite-checkpoint") || o.config == "" {
+		return fmt.Errorf("load, metrics and satellite-checkpoint require -config; use convert-p1 for the official gzip dataset")
 	}
 
 	return loadOrMeasure(o)
@@ -151,6 +155,18 @@ func loadOrMeasure(o options) error {
 		return err
 	}
 	defer store.Close()
+
+	if o.mode == "satellite-checkpoint" {
+		state, err := store.LoadState(ctx, aggregator.SourceSatellite)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return json.NewEncoder(os.Stdout).Encode(map[string]any{"has_checkpoint": false})
+		}
+		if err != nil {
+			return err
+		}
+
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"has_checkpoint": true, "committed_offset": state.Offset})
+	}
 
 	if o.mode == "metrics" {
 		metrics, err := store.NodeMetrics(ctx)
