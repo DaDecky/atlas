@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ASSETS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ASSETS))
@@ -115,10 +115,17 @@ class OperationTests(unittest.TestCase):
             def save(path, value):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps(value))
-            with patch.object(demo, "save_json", side_effect=save), patch.object(instance, "emit"), patch.object(instance, "satellite_preflight"), patch.object(instance, "request", return_value={"ok": True}) as http:
+            with patch.object(demo, "save_json", side_effect=save), patch.object(instance, "emit"), patch.object(instance, "satellite_preflight"), patch.object(runner, "run", return_value=b'{"ok":true}\n200') as http:
                 instance.start_satellite()
-                self.assertEqual(http.call_args.kwargs["method"], "POST")
-                self.assertNotIn("payload", http.call_args.kwargs)
+                command = http.call_args.args[0]
+                self.assertEqual(command[:2], ["curl", "--disable"])
+                self.assertEqual(command[command.index("--request") + 1], "POST")
+                self.assertEqual(command[command.index("--retry") + 1], "0")
+                self.assertEqual(command[-1], demo.SATELLITE + "/v1/exam/start")
+                self.assertNotIn("synthetic-test-token", " ".join(command))
+                self.assertIn(b'header = "Authorization: Bearer synthetic-test-token"', http.call_args.kwargs["data"])
+                self.assertNotIn(b"data-binary", http.call_args.kwargs["data"])
+                self.assertTrue(http.call_args.kwargs["private"])
                 with self.assertRaises(ValueError):
                     instance.start_satellite()
                 self.assertEqual(http.call_count, 1)
@@ -132,6 +139,41 @@ class OperationTests(unittest.TestCase):
             value = json.loads(kwargs["data"])
             self.assertEqual(value["kind"], "Secret")
             self.assertTrue(arguments[-2:] == ["-f", "-"])
+
+    def test_failed_port_forward_reconnects_without_stopping_healthy_service(self):
+        instance = self.make_demo(RecordingRunner(dry_run=False))
+        slices = {"items": [
+            {"metadata": {"labels": {"kubernetes.io/service-name": service}}, "endpoints": [
+                {"conditions": {"ready": ready}, "targetRef": {"kind": "Pod", "name": name}}
+                for name, ready in pods
+            ]}
+            for service, pods in [
+                ("client-api", [("client-a", True), ("client-b", True), ("client-0", False)]),
+                ("auth", [("auth-a", True)]),
+            ]
+        ]}
+        failed, healthy, replacement = Mock(), Mock(), Mock()
+        failed.poll.return_value = 1
+        healthy.poll.return_value = replacement.poll.return_value = None
+        with patch.object(demo.subprocess, "check_output", return_value=json.dumps(slices).encode()), \
+             patch.object(demo, "port_available", return_value=True), \
+             patch.object(demo.subprocess, "Popen", side_effect=[failed, healthy, replacement]) as spawn, \
+             patch.object(demo.time, "sleep", side_effect=[None, KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                instance.ports()
+        targets = [call.args[0][call.args[0].index("port-forward") + 1] for call in spawn.call_args_list]
+        self.assertEqual(targets, ["pod/client-a", "pod/auth-a", "pod/client-b"])
+        failed.terminate.assert_not_called()
+        healthy.terminate.assert_called_once()
+        replacement.terminate.assert_called_once()
+
+    def test_port_check_leaves_existing_listener_in_place(self):
+        with demo.socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            self.assertFalse(demo.port_available(port))
+        self.assertTrue(demo.port_available(port))
 
     def test_p3_listing_obeys_internal_ops_page_limit(self):
         self.assertIn("limit=10", (ASSETS / "p3/requests.http").read_text())

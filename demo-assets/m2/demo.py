@@ -3,6 +3,7 @@
 import argparse
 import base64
 import datetime
+import errno
 import getpass
 import hashlib
 import json
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import socket
 import subprocess
 import sys
 import threading
@@ -25,6 +27,19 @@ SATELLITE = "https://satellite.naufarrel.dev"
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def port_available(port):
+    with socket.socket() as listener:
+        if os.name != "nt":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind(("127.0.0.1", port))
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                return False
+            raise
+    return True
 
 
 class Demo:
@@ -52,6 +67,8 @@ class Demo:
         headers = {"Content-Type": "application/json", "X-Correlation-ID": "atlas-" + self.run_id}
         if token:
             headers["Authorization"] = "Bearer " + token
+        if origin == SATELLITE:
+            return self._satellite_request(path, method, headers, payload)
         request = urllib.request.Request(origin.rstrip("/") + path, method=method, headers=headers,
                                          data=json.dumps(payload).encode() if payload is not None else None)
         started = time.monotonic()
@@ -62,6 +79,26 @@ class Demo:
                 return result
         except urllib.error.HTTPError as error:
             raise RuntimeError(f"HTTP {error.code} at {path}; response body omitted") from None
+
+    def _satellite_request(self, path, method, headers, payload):
+        # Keep credentials off the command line and disable user curlrc settings.
+        config = ["header = " + json.dumps(f"{name}: {value}") for name, value in headers.items()]
+        if payload is not None:
+            config.append("data-binary = " + json.dumps(json.dumps(payload)))
+        command = [
+            "curl", "--disable", "--silent", "--show-error", "--proto", "=https",
+            "--retry", "0", "--max-time", "60", "--config", "-",
+            "--request", method, "--write-out", "\n%{http_code}", "--url", SATELLITE + path,
+        ]
+        started = time.monotonic()
+        response = self.runner.run(command, data=("\n".join(config) + "\n").encode(), private=True, timeout=65)
+        body, _, status = response.rpartition(b"\n")
+        code = int(status)
+        if not 200 <= code < 300:
+            raise RuntimeError(f"HTTP {code} at {path}; response body omitted")
+        result = json.loads(body)
+        print(f"HTTP {code} time_total={time.monotonic() - started:.3f}s", file=sys.stderr)
+        return result
 
     def login(self, prefix):
         result = self.request(self.config["auth_url"], "/auth/login", payload={
@@ -114,9 +151,7 @@ class Demo:
                    "--demo-node-ips", *[node["ip"] for node in self.config["nodes"]]]
         if cidrs := verified.get("node_pod_cidrs"):
             command += ["--demo-pod-cidrs", *cidrs]
-        environment = os.environ.copy()
-        environment["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
-        self.runner.run(command, env=environment, timeout=3600, stream=True)
+        self.runner.run(command, timeout=3600, stream=True)
         self.configure_exam()
 
     def satellite_preflight(self):
@@ -143,89 +178,186 @@ class Demo:
 
     def exam(self, problem, since=None):
         if problem == "p5":
-            if not since:
-                page = self.request(self.config["sensor_url"], "/v1/observations?limit=1", token=self.required("PANTAI_AUTH_TOKEN"))
-                since = "dry-run-sensor-time" if self.runner.dry_run else page.get("generated_at")
-            if not since:
-                raise ValueError("Cannot determine sensor observation time; provide --since RFC3339 explicitly")
-            if not self.runner.dry_run:
-                if datetime.datetime.fromisoformat(since.replace("Z", "+00:00")).tzinfo is None:
-                    raise ValueError("P5 --since must include its timezone")
-                save_json(self.evidence / "p5-window.json", {"since": since, "started_at_wall_clock": utc_now(), "clock": "sensor generated_at or explicit --since"})
+            self.p5_window(since)
         result = self.kubectl("exec", "-n", "tester-agent", "daemonset/tester-agent", "--", "/app", "run", "exam", problem)
         if not self.runner.dry_run:
             write_private(self.evidence / (problem + "-exam.txt"), result)
             print(result.decode(errors="replace"))
 
+    def p5_window(self, since=None):
+        if not since:
+            page = self.request(self.config["sensor_url"], "/v1/observations?limit=1", token=self.required("PANTAI_AUTH_TOKEN"))
+            since = "dry-run-sensor-time" if self.runner.dry_run else page.get("generated_at")
+        if not since:
+            raise ValueError("Cannot determine sensor observation time; provide --since RFC3339 explicitly")
+        if not self.runner.dry_run and datetime.datetime.fromisoformat(since.replace("Z", "+00:00")).tzinfo is None:
+            raise ValueError("P5 --since must include its timezone")
+        self.emit("p5-window.json", {"since": since, "started_at_wall_clock": utc_now(), "clock": "sensor generated_at or explicit --since"})
+
     def ports(self):
-        processes = []
+        namespace = self.config["namespace"]
         forwards = [("client-api", "8080:8080"), ("auth", "8084:8084"), ("aggregator", "8083:8083"),
                     ("sensor-pantai", "18080:8080"), ("victoriametrics", "8428:8428"), ("jaeger", "16686:16686")]
-        try:
+
+        def forward(resource, mapping):
+            return kube(self.config, "-n", namespace, "port-forward", resource, mapping, "--address=127.0.0.1")
+
+        if self.runner.dry_run:
             for service, mapping in forwards:
-                command = kube(self.config, "-n", self.config["namespace"], "port-forward", "svc/" + service, mapping, "--address=127.0.0.1")
-                if self.runner.dry_run:
-                    self.runner.run(command)
-                else:
-                    processes.append(subprocess.Popen(command, cwd=ROOT))
-            if not self.runner.dry_run:
-                print("Port forwards running on localhost; Ctrl+C stops all six.")
-                while all(process.poll() is None for process in processes):
-                    time.sleep(1)
-                raise RuntimeError("A port forward exited; inspect its output and restart ports")
+                self.runner.run(forward("svc/" + service, mapping))
+            return
+
+        processes, last_pod = {}, {}
+        busy_ports = set()
+        discover = kube(self.config, "-n", namespace, "get", "endpointslices", "-o", "json", "--request-timeout=5s")
+        print("Port forwards reconnect independently; Ctrl+C stops all six.", flush=True)
+        try:
+            while True:
+                for service, process in list(processes.items()):
+                    if process.poll() is not None:
+                        del processes[service]
+                        print(f"{service}: port forward ended; looking for a Ready pod.", file=sys.stderr)
+
+                if len(processes) < len(forwards):
+                    try:
+                        output = subprocess.check_output(discover, cwd=ROOT, stderr=subprocess.PIPE, timeout=7)
+                        slices = json.loads(output)["items"]
+                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                        print("Could not list EndpointSlices; retrying missing port forwards.", file=sys.stderr)
+                        time.sleep(3)
+                        continue
+
+                    ready_pods = {}
+                    for entry in slices:
+                        service = entry["metadata"]["labels"].get("kubernetes.io/service-name")
+                        for endpoint in entry.get("endpoints", []):
+                            target = endpoint.get("targetRef", {})
+                            if endpoint.get("conditions", {}).get("ready") is True and target.get("kind") == "Pod":
+                                ready_pods.setdefault(service, set()).add(target["name"])
+
+                    for service, mapping in forwards:
+                        if service in processes or not ready_pods.get(service):
+                            continue
+                        port = int(mapping.split(":", 1)[0])
+                        if not port_available(port):
+                            if port not in busy_ports:
+                                print(f"{service}: localhost port {port} is in use; waiting for it to become available.", file=sys.stderr)
+                                busy_ports.add(port)
+                            continue
+                        busy_ports.discard(port)
+                        pod = min(ready_pods[service], key=lambda name: (name == last_pod.get(service), name))
+                        processes[service] = subprocess.Popen(forward("pod/" + pod, mapping), cwd=ROOT)
+                        last_pod[service] = pod
+                time.sleep(3)
         finally:
-            for process in processes:
-                process.terminate()
-            for process in processes:
-                process.wait(timeout=10)
+            for process in processes.values():
+                if process.poll() is None:
+                    process.terminate()
+            for process in processes.values():
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
     def capture(self):
         ns = self.config["namespace"]
-        commands = {
-            "notifier": kube(self.config, "-n", ns, "logs", "-f", "deploy/notifier", "--since=1h"),
-            "tester": kube(self.config, "-n", "tester-agent", "logs", "-f", "-l", "app=tester-agent", "--prefix=true", "--max-log-requests=10", "--since=5m"),
-            "aggregator": kube(self.config, "-n", ns, "logs", "-f", "-l", "app=aggregator", "--prefix=true", "--max-log-requests=10", "--since=5m"),
+        sources = {
+            "notifier": (ns, "notifier", "notifier", "1h"),
+            "tester": ("tester-agent", "tester-agent", "agent", "5m"),
+            "aggregator": (ns, "aggregator", "aggregator", "5m"),
         }
         if self.runner.dry_run:
-            for command in commands.values():
-                self.runner.run(command)
+            for namespace, app, container, since in sources.values():
+                self.runner.run(kube(self.config, "-n", namespace, "logs", "-f", "-l", "app=" + app,
+                                     "-c", container, "--since=" + since))
             return
         self.evidence.mkdir(parents=True, exist_ok=True)
-        save_json(self.evidence / "capture-window.json", {"started_at": utc_now()})
-        stop, lock, processes = threading.Event(), threading.Lock(), []
+        window = self.evidence / "capture-window.json"
+        if not window.exists():
+            save_json(window, {"started_at": utc_now()})
+        streams = {}
+        last_line = {}
 
-        def follow(label, command):
-            while not stop.is_set():
-                with lock:
-                    if stop.is_set():
-                        return
-                    process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                    processes.append(process)
-                with (self.evidence / (label + ".log")).open("ab") as output:
-                    for line in process.stdout:
-                        output.write(line)
-                        output.flush()
-                        if label == "tester":
-                            print(line.decode(errors="replace").rstrip(), flush=True)
+        def list_items(*args):
+            command = kube(self.config, *args, "-o", "json", "--request-timeout=5s")
+            return json.loads(subprocess.check_output(command, cwd=ROOT, stderr=subprocess.PIPE, timeout=7))["items"]
+
+        def read_stream(key, process, prefix):
+            label, _ = key
+            with process.stdout, (self.evidence / (label + ".log")).open("ab", buffering=0) as output:
+                for index, line in enumerate(process.stdout):
+                    if index == 0 and line == last_line.get(key):
+                        continue
+                    last_line[key] = line
+                    _, _, message = line.partition(b" ")
+                    line = prefix + message
+                    output.write(line)
+                    if label == "tester":
+                        print(line.decode(errors="replace").rstrip(), flush=True)
+
+        def stop_stream(process, thread):
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
                 process.wait()
-                stop.wait(1)
+            thread.join()
 
-        threads = [threading.Thread(target=follow, args=item, daemon=True) for item in commands.items()]
-        for thread in threads:
-            thread.start()
-        try:
-            print("Capturing notifier/tester/aggregator; Tester Agent logs remain visible. Ctrl+C stops capture.")
-            while True:
-                time.sleep(1)
-        finally:
-            stop.set()
-            with lock:
-                for process in processes:
-                    if process.poll() is None:
-                        process.terminate()
-            for thread in threads:
-                thread.join(timeout=10)
-            save_json(self.evidence / "capture-ended.json", {"finished_at": utc_now()})
+        print("Capturing logs from Ready nodes; Tester Agent logs remain visible. Ctrl+C stops capture.", flush=True)
+        with (self.evidence / "capture-errors.log").open("ab") as errors:
+            try:
+                self._capture_streams(sources, streams, last_line, list_items, read_stream, stop_stream, errors)
+            finally:
+                for stream in streams.values():
+                    stop_stream(*stream)
+                save_json(self.evidence / "capture-ended.json", {"finished_at": utc_now()})
+
+    def _capture_streams(self, sources, streams, last_line, list_items, read_stream, stop_stream, errors):
+        while True:
+            try:
+                online = {
+                    node["metadata"]["name"] for node in list_items("get", "nodes")
+                    if any(c["type"] == "Ready" and c["status"] == "True" for c in node["status"]["conditions"])
+                }
+                pods = {
+                    namespace: list_items("-n", namespace, "get", "pods", "-l", "app in (notifier,aggregator,tester-agent)")
+                    for namespace in {source[0] for source in sources.values()}
+                }
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                time.sleep(3)
+                continue
+            targets = {}
+            for label, (namespace, app, container, lookback) in sources.items():
+                for pod in pods[namespace]:
+                    metadata = pod["metadata"]
+                    if metadata.get("labels", {}).get("app") != app or metadata.get("deletionTimestamp"):
+                        continue
+                    if pod["spec"].get("nodeName") not in online:
+                        continue
+                    if any(c["name"] == container and "running" in c["state"]
+                           for c in pod["status"].get("containerStatuses", [])):
+                        targets[label, metadata["name"]] = (namespace, container, lookback)
+            for key, stream in list(streams.items()):
+                if key not in targets or stream[0].poll() is not None:
+                    stop_stream(*stream)
+                    del streams[key]
+            for key, (namespace, container, lookback) in targets.items():
+                if key in streams:
+                    continue
+                label, pod = key
+                timestamp = last_line.get(key, b"").partition(b" ")[0]
+                since = "--since-time=" + timestamp.decode() if timestamp else "--since=" + lookback
+                command = kube(self.config, "-n", namespace, "logs", "-f", "pod/" + pod, "-c", container,
+                               "--timestamps=true", "--tail=-1", since)
+                process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=errors)
+                prefix = f"[pod/{pod}/{container}] ".encode() if label != "notifier" else b""
+                thread = threading.Thread(target=read_stream, args=(key, process, prefix), daemon=True)
+                streams[key] = (process, thread)
+                thread.start()
+            time.sleep(3)
 
     def runner_services(self):
         for name, selector, target, node_port in [("client-api-k6", "client-api", 8080, 32562), ("auth-k6", "auth", 8084, 31561)]:
@@ -289,7 +421,7 @@ def parser():
     command.add_argument("--interactive", action="store_true", help="read token and exam keys with hidden prompts")
     command = commands.add_parser("status")
     command.add_argument("--live", action="store_true")
-    for name in ["deploy", "configure-exam", "ports", "capture", "runner-services", "p3-list", "p3-replay", "export-satellite", "satellite-preflight", "error-budget", "scale-sequence"]:
+    for name in ["deploy", "configure-exam", "ports", "capture", "runner-services", "p3-list", "p3-replay", "export-satellite", "satellite-preflight", "p5-window", "error-budget", "scale-sequence"]:
         commands.add_parser(name)
     command = commands.add_parser("start-satellite")
     command.add_argument("--recording-started", action="store_true", required=True)
@@ -367,6 +499,7 @@ def main():
     elif args.command == "capture": demo.capture()
     elif args.command == "runner-services": demo.runner_services()
     elif args.command == "satellite-preflight": demo.satellite_preflight()
+    elif args.command == "p5-window": demo.p5_window()
     elif args.command == "start-satellite": demo.start_satellite()
     elif args.command == "exam": demo.exam(args.problem, args.since)
     elif args.command == "probe":

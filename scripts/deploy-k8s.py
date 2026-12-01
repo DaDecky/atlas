@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,7 +115,7 @@ def main():
     run(kube + ["cluster-info"])
     cache = ROOT / ".deploy"
     cache.mkdir(exist_ok=True)
-    generator = ["python", "scripts/build-k8s-manifests.py"]
+    generator = [sys.executable, "scripts/build-k8s-manifests.py"]
     demo_overlay = cache / "demo-topology.json"
     if args.demo_node_ips:
         generator += ["--demo-output", str(demo_overlay), "--demo-node-ips", *args.demo_node_ips]
