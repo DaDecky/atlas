@@ -157,7 +157,7 @@ func loadOrMeasure(o options) error {
 	defer store.Close()
 
 	if o.mode == "satellite-checkpoint" {
-		state, err := store.LoadState(ctx, aggregator.SourceSatellite)
+		offset, err := store.StreamCheckpoint(ctx, aggregator.SourceSatellite)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return json.NewEncoder(os.Stdout).Encode(map[string]any{"has_checkpoint": false})
 		}
@@ -165,7 +165,7 @@ func loadOrMeasure(o options) error {
 			return err
 		}
 
-		return json.NewEncoder(os.Stdout).Encode(map[string]any{"has_checkpoint": true, "committed_offset": state.Offset})
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"has_checkpoint": true, "committed_offset": offset})
 	}
 
 	if o.mode == "metrics" {

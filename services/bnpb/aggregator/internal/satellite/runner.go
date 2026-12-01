@@ -28,19 +28,20 @@ type CommitInfo struct {
 }
 
 type Runner struct {
-	Origin, Token string
-	Client        *http.Client
-	Sink          Sink
-	Guard         func(context.Context) error
-	Decode        func(SSEEvent) (Frame, error)
-	IdleTimeout   time.Duration
-	BatchInterval time.Duration
-	RenewInterval time.Duration
-	BatchSize     int
-	Backoff       func(int) time.Duration
-	OnCommit      func(CommitInfo)
-	OnError       func(error)
-	committed     bool
+	Origin, Token      string
+	Client             *http.Client
+	Sink               Sink
+	Guard              func(context.Context) error
+	Decode             func(SSEEvent) (Frame, error)
+	IdleTimeout        time.Duration
+	BatchInterval      time.Duration
+	RenewInterval      time.Duration
+	BatchSize          int
+	CompressCheckpoint bool
+	Backoff            func(int) time.Duration
+	OnCommit           func(CommitInfo)
+	OnError            func(error)
+	committed          bool
 }
 
 type feedStatus struct {
@@ -256,7 +257,11 @@ func (r *Runner) flush(ctx context.Context, engine *Engine, pending *batch) erro
 		return err
 	}
 
-	payload, err := engine.Snapshot()
+	snapshot := engine.Snapshot
+	if r.CompressCheckpoint {
+		snapshot = engine.compressedSnapshot
+	}
+	payload, err := snapshot()
 	if err != nil {
 		return err
 	}

@@ -384,9 +384,34 @@ func (c *Cluster) LoadState(ctx context.Context, source string) (StreamState, er
 		return StreamState{}, err
 	}
 
-	return readCopies(ctx, c, holders, placement.Shard("metadata:"+source), streamStateDeadline, func(call context.Context, store *Store) (StreamState, error) {
-		return store.LoadState(call, source)
-	})
+	// Unlike ordinary hazard reads, requesting both checkpoint bodies can
+	// transiently allocate two full snapshots in Go and in PostgreSQL.
+	shard := placement.Shard("metadata:" + source)
+	var failures []error
+	for _, holder := range holders {
+		store := c.copyStore(holder, shard)
+		call, cancel := c.copyContext(ctx, store, streamStateDeadline)
+		state, err := store.LoadState(call, source)
+		cancel()
+		if err == nil {
+			return state, nil
+		}
+		failures = append(failures, err)
+		if ctx.Err() != nil {
+			return StreamState{}, ctx.Err()
+		}
+	}
+	return StreamState{}, errors.Join(failures...)
+}
+
+// StreamCheckpoint returns the latest serving offset without reading its payload.
+func (c *Cluster) StreamCheckpoint(ctx context.Context, source string) (int64, error) {
+	table, _, err := c.Placement.Load(ctx)
+	if err != nil {
+		return 0, err
+	}
+	_, offset, err := c.streamStateHolders(ctx, table, source)
+	return offset, err
 }
 
 // shardReadSlots bounds concurrent shard reads across requests on this replica.

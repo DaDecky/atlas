@@ -91,10 +91,14 @@ func satelliteWork(store runtimeData, meter metric.Meter, log *slog.Logger) (lea
 		transport.ResponseHeaderTimeout = 5 * time.Second
 		defer transport.CloseIdleConnections()
 
+		// Each commit serializes and stores the full checkpoint. Coalesce
+		// nearby frames while keeping a bounded flush interval.
 		runner := &satellite.Runner{
 			Origin: origin, Token: token, Sink: sink, Guard: guard, IdleTimeout: idle,
-			Client:  &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-			OnError: func(err error) { log.Warn("satellite_reconnect", "reason", err.Error()) },
+			BatchInterval:      500 * time.Millisecond,
+			CompressCheckpoint: true,
+			Client:             &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+			OnError:            func(err error) { log.Warn("satellite_reconnect", "reason", err.Error()) },
 			OnCommit: func(info satellite.CommitInfo) {
 				if observe != nil {
 					observe(ctx, info)

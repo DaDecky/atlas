@@ -5,6 +5,7 @@ package aggregator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,10 @@ func TestDataIntegrationStreamStateUsesNewestServingOffset(t *testing.T) {
 	older := StreamState{Offset: 25, Payload: json.RawMessage(`{"offset":25}`)}
 	newer := StreamState{Offset: 30, Payload: json.RawMessage(`{"offset":30}`)}
 
+	if _, err := cluster.StreamCheckpoint(ctx, source); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("empty stream checkpoint: got %v, want ErrNoRows", err)
+	}
+
 	if _, err = cluster.copyStore(copies[0], shard).CommitState(ctx, batch, older); err != nil {
 		t.Fatal(err)
 	}
@@ -49,6 +54,10 @@ func TestDataIntegrationStreamStateUsesNewestServingOffset(t *testing.T) {
 	wrongPayload := StreamState{Offset: newer.Offset, Payload: older.Payload}
 	if store.verifyStreamCommit(ctx, source, wrongPayload) {
 		t.Fatal("a different payload was accepted at the same offset")
+	}
+
+	if offset, err := cluster.StreamCheckpoint(ctx, source); err != nil || offset != newer.Offset {
+		t.Fatalf("checkpoint returned offset %d, want %d: %v", offset, newer.Offset, err)
 	}
 
 	for range 4 {

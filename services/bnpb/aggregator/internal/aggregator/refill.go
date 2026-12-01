@@ -470,7 +470,7 @@ func (s *Store) restoreState(ctx context.Context, source string, offset int64, r
 
 	_, err = tx.Exec(ctx, `INSERT INTO stream_state(source,committed_offset,payload) VALUES($1,$2,$3::jsonb)
  ON CONFLICT(source) DO UPDATE SET committed_offset=EXCLUDED.committed_offset,payload=EXCLUDED.payload
- WHERE stream_state.committed_offset < EXCLUDED.committed_offset`, source, offset, string(raw))
+	 WHERE stream_state.committed_offset < EXCLUDED.committed_offset`, source, offset, raw)
 	if err != nil {
 		return err
 	}

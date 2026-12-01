@@ -3,6 +3,7 @@ package satellite
 import (
 	"bytes"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"math"
 	"sort"
@@ -32,7 +33,7 @@ func New() *Engine {
 
 func Restore(raw []byte) (*Engine, error) {
 	e := New()
-	if err := json.Unmarshal(raw, &e.state); err != nil || e.state.Version != 1 || e.state.Offset < 0 ||
+	if err := decodeCheckpoint(raw, &e.state); err != nil || e.state.Version != 1 || e.state.Offset < 0 ||
 		e.state.Records == nil || e.state.Tombstones == nil || e.state.Owners == nil || e.state.Fires == nil {
 		return nil, errors.New("invalid satellite checkpoint")
 	}
@@ -61,7 +62,13 @@ func Restore(raw []byte) (*Engine, error) {
 	return e, nil
 }
 
-func (e *Engine) Snapshot() ([]byte, error) { return json.Marshal(e.state) }
+func (e *Engine) Snapshot() ([]byte, error) {
+	var out bytes.Buffer
+	if err := jsonv2.MarshalWrite(&out, e.state, json.DefaultOptionsV1()); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
 
 func (e *Engine) Position() (int64, bool) { return e.state.Offset, e.state.HasOffset }
 
